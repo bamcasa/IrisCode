@@ -1,0 +1,224 @@
+# IrisCode Technical Specification v1.0
+
+> **문서 표기 규약 (Implementation Status Tags)**
+> - **`[Baseline]`**: 현재 레퍼런스 프로토타입에서 검증 및 동작이 완료된 표준 규격
+> - **`[Draft]`**: 고밀도·실물 카메라 환경 확장을 위해 정의된 목표 규격 (튜닝에 따라 상수 변경 가능)
+
+---
+
+## 1. 개요 및 규약 (Overview & Conventions)
+
+### 1.1 목적 및 프로파일 정의
+- **작성 내용:**
+  - 송신기(Encoder)와 수신기(Decoder)를 서로 다른 언어(JS, C++, Python 등)로 독립 구현해도 비트 단위로 호환되도록 물리·데이터링크·전송 계층 규격을 정의합니다.
+  - 운용 환경에 따른 두 가지 프로파일을 명시합니다: **Standard Profile (`7-Ring`, 안정성 우선)** vs **High-Density Profile (`25-Ring`, 대역폭 우선)**.
+
+### 1.2 좌표계, 색공간 및 데이터 표현 규약
+- **작성 내용:**
+  - **공간 좌표계:** 이미지 좌상단 `(0, 0)` 원점, `+X` 우측, `+Y` 하단 기준. 각도 `0 rad (0°)`는 `+X`축(3시 방향)을 기준으로 시계 방향(`+Y` 방향) 증가.
+  - **색공간(Color Space):** 표준 `sRGB` 기준 (비선형 감마 적용 상태 vs 블랙 레벨 감산 후 선형 판정 구간 구분).
+  - **바이트·비트 순서:** 모든 다중 바이트 필드는 **Big-Endian (Network Byte Order)**, 비트 패킹은 **MSB-first**를 따름.
+
+### 1.3 시스템 상수 정의 테이블 (System Constants)
+- **작성 내용:** 코드에 하드코딩되어야 할 기하·시간·색상·전송 상수를 표로 고정합니다.
+  - **기하 상수:** `MAX_RING` (`7` / `25`), `CELL_RADIUS` (`14.5 px`), `GUARD_BAND_RATIO` (`0.22`, 셀 반지름 대비 22% 검은 여백), `SAMPLE_RADIUS_RATIO` (`0.72`)
+  - **시간·동기화 상수:** `PAYLOAD_FPS` (`15`~`60`), `HEADER_SUB_RATE` (저속 코어 링 갱신 분주비), `INTERP_ALPHA` (위상 보간 계수 `0.0 ~ 1.0`)
+  - **전송·색상 상수:** `BYTES_PER_DROPLET` (`12`), `MAX_SEED_ID` (`250`), `PALETTE_8` (8원색 인덱스 `0~7` 및 RGB 튜플 테이블), `COLOR_DIST_THRESHOLD`
+
+---
+
+## 2. 물리·기하 계층 명세 (Physical & Geometric Layer)
+
+### 2.0 이론적 설계 근거 (Design Rationale)
+- **작성 내용 (이론 정리 핵심):**
+  - **육각 밀집 패킹 효율:** 정육각 격자(Axial Hex Grid)가 직교 사각 격자 대비 동일 면적당 셀 배치 밀도를 $\frac{2}{\sqrt{3}} \approx 1.154$배(약 15.4%) 높이는 기하학적 유도 과정.
+  - **광학 간섭(ISI) 차단:** 다크 가드 밴드(`#050609`)가 OLED/LCD의 빛 번짐(Blooming)과 렌즈 색수차로 인한 인접 셀 간 색상 혼합을 차단하는 원리.
+  - **180° 위상 모호성 제거:** 대칭 도형(선분·타원)과 달리 헤드(둥근 끝 + 고휘도 비콘)와 테일(뾰족한 끝)을 가진 비대칭 혜성 글리프(Comet Pin)가 $0^\circ \sim 315^\circ$의 8방향(3-Bit)을 유일하게 결정하는 이유.
+
+### 2.1 결정론적 격자 생성 알고리즘 (Deterministic Grid Generation)
+- **작성 내용:**
+  - 축 좌표 $(q, r)$에서 2D 캔버스 좌표 $(x, y)$로의 변환 공식:
+    $$x = x_c + R_{\text{cell}} \sqrt{3} \left(q + \frac{r}{2}\right), \quad y = y_c + R_{\text{cell}} \frac{3}{2} r$$
+  - 중심 `(0, 0)`에서 시작해 각 링의 12시 방향 `(0, -ring)`부터 6방향 벡터 `[[1,0], [0,1], [-1,1], [-1,0], [0,-1], [1,-1]]` 순으로 순회하며 1차원 배열 인덱스 `idx`에 매핑하는 결정론적 절차.
+
+### 2.2 구역 할당 규칙 (Zone Partitioning)
+- **작성 내용:** 링 번호(`ring`)와 변 위상(`step`)에 따른 셀 역할 결정 조건식.
+  - `ring == 0` $\rightarrow$ `bullseye` (중심 좌표 동기화 타깃)
+  - `ring ∈ {1, 2}` $\rightarrow$ `header` (Seed ID 및 무결성 체크섬 전송, 18셀)
+  - `2 < ring < MAX_RING` $\rightarrow$ `payload` (데이터 페이로드 전송, 7단 기준 108셀)
+  - `ring == MAX_RING` & `step == 0` $\rightarrow$ `anchor` (6꼭짓점 기준 색상 및 12시 `side == 0` 이중 링 마스터 앵커)
+  - `ring == MAX_RING` & `step != 0` $\rightarrow$ `timing` (롤링 셔터 위상 검출용 교차 도트)
+
+### 2.3 심볼 변조 및 비트 패킹 (Symbol Modulation)
+- **작성 내용:**
+  - 9-Bit 정수 $S \in [0, 511]$와 `(AngleBits, OuterRGB, InnerRGB)` 간의 비트 마스크 연산식:
+    $$\text{AngleBits} = (S \gg 6) \ \& \ \text{0x07}, \quad \text{OuterIdx} = (S \gg 3) \ \& \ \text{0x07}, \quad \text{InnerIdx} = S \ \& \ \text{0x07}$$
+  - 양자화 각도 $\theta = \text{AngleBits} \times \frac{\pi}{4}$ 및 프레임 간 최단 경로 위상 보간(Shortest-Path Angular Interpolation) 수식.
+
+---
+
+## 3. 데이터링크·전송 계층 명세 (Data Link & Transport Layer)
+
+### 3.0 이론적 설계 근거 (Design Rationale)
+- **작성 내용 (이론 정리 핵심):**
+  - 역채널(ACK/NACK)이 없는 단방향 에어갭(Air-Gap) 광학 채널에서 프레임 드롭과 롤링 셔터 손실을 극복하기 위한 무율 부호(Rateless / LT Fountain Code)의 정보이론적 배경.
+  - 원본 블록 수 $K$ 대비 수신 드로플릿 수 $N = (1+\epsilon)K$ 시점에서 이진 생성 행렬 $\mathbf{A} \in \mathbb{F}_2^{N \times K}$의 계수(Rank)가 $K$에 수렴하는 확률적 조건.
+
+### 3.1 프레임 패킷 레이아웃 (Wire Format)
+- **작성 내용:**
+  - **전체 스트림 캡슐화:** `[Length: 16-bit Big-Endian] || [UTF-8 / Binary Payload] || [Zero Padding]` $\rightarrow$ `BYTES_PER_DROPLET` 단위로 $K$개 소스 블록 분할.
+  - **단일 드로플릿 논리 패킷 구조:** `SeedID (8-bit)` + `DropletPayload (96-bit / 12 Bytes)` + `IntegrityTag (8-bit Baseline / 16-bit CRC-16)`.
+
+### 3.2 의사난수 및 차수 분포 알고리즘 (PRNG & Degree Distribution)
+- **작성 내용:**
+  - `mulberry32(seed * 7919)`의 정확한 32비트 부호 없는 정수(`>>> 0`) 비트 연산식 (언어별 정수 오버플로우 일치 규약).
+  - 난수 $r \in [0, 1)$에 따른 차수(Degree) $d$ 결정 구간식($r < 0.38 \Rightarrow d=1$, $r < 0.82 \Rightarrow d=2$, 그 외 $d \in \{3, 4\}$) 및 중복 없는 블록 인덱스 집합 $\mathcal{I} \subset \{0, \dots, K-1\}$ 샘플링 알고리즘.
+
+### 3.3 무결성 검증 (Integrity Check: Checksum & CRC-16)
+- **작성 내용:**
+  - **`[Baseline]` 8비트 가중 체크섬:** `chk = (seed + Σ payload[b] * (b + 3)) & 0xFF`
+  - **`[v1.0 Standard]` CRC-16-CCITT:** 생성 다항식 `0x1021`, 초기값 `0xFFFF`, 입력 범위 `SeedID (1B) || DropletPayload (12B)`, 최종 XOR `0x0000` 명세 (가우스 소거법 행렬 오염 확률 $\le 2^{-16}$ 보장).
+
+### 3.4 프레임 내 중복 부호화 및 매핑 규칙 (Intra-frame Repetition & ECC)
+- **작성 내용 (3장과 4장 Stage 5를 연결하는 핵심 명세):**
+  - **`[Baseline]` 반복 분산 매핑 (Repetition Coding):**
+    - `headerCells` (18셀): 짝수 인덱스(9셀)에 `SeedID`, 홀수 인덱스(9셀)에 `Checksum`을 9중 반복 기록.
+    - `payloadCells` (108셀): 12바이트를 24개의 4-bit 니블(High/Low)로 나눈 뒤, 9비트 셀의 `(AngleBits, OuterIdx, InnerIdx)`에 분산 인코딩하고 프레임 내 4.5회 반복 배치하는 인덱스 공식 (`i = b * 2 + 24 * m`).
+  - **`[Draft]` Reed-Solomon 패리티 배치:** 최외곽 링($R_{23} \sim R_{25}$)에 $GF(2^8)$ 기반 RS 패리티 심볼을 인터리빙 배치하는 규칙.
+
+### 3.5 복원 상태 머신 (Gaussian Elimination State Machine)
+- **작성 내용:**
+  - 기저 행렬 `basisRows[K]` 및 `basisPayloads[K]`의 상태 전이(`IDLE` $\rightarrow$ `COLLECTING` $\rightarrow$ `FULL_RANK_SOLVED`).
+  - 새로운 드로플릿 수신 시 수행되는 On-the-fly **전방 소거(Forward Elimination)** 및 `solvedCount == K` 도달 시 대각 행렬화를 위한 **역대입(Back-Substitution)** 의사코드(Pseudocode).
+
+---
+
+## 4. 수신기 비전 디코딩 파이프라인 (Vision Decoding Pipeline)
+
+### 4.0 이론적 설계 근거 (Design Rationale)
+- **작성 내용 (이론 정리 핵심):**
+  - 광학적 초점 흐림(Defocus Blur)이나 등방성 점 확산 함수(PSF)가 적용되어도 밝기 1차 공간 모멘트(Intensity Centroid) 벡터의 방향각 $\theta = \text{atan2}(C_y, C_x)$가 불변(Invariant)으로 보존되는 수학적 증명.
+  - 불균일 조명 하에서 삼각 분할 색상 보정 행렬(Barycentric CCM)이 색 왜곡을 선형 역보정하는 원리.
+
+*(이하 모든 단계는 **Input $\rightarrow$ Process $\rightarrow$ Output $\rightarrow$ Fallback** 포맷으로 통일 기술)*
+
+### Stage 1. 기하 정합 및 좌표 역투영 (Geometric Registration)
+- **Input:** 캡처된 원시 RGB 프레임 $I_{\text{raw}}(u, v)$
+- **Process:**
+  - `[Baseline]` 중앙 정사각형 크롭 후 사전 계산된 격자 좌표 $(x_i, y_i)$ 직접 샘플링.
+  - `[Draft]` 중심 `bullseye`와 외곽 6개 `anchor` 검출 후 12시 이중 링 기준으로 방향 정렬 $\rightarrow$ 7점 RANSAC으로 $3 \times 3$ 호모그래피 행렬 $\mathbf{H}$ 추정 및 역투영 좌표 $(u_i, v_i) = \mathbf{H}^{-1}[x_i, y_i, 1]^T$ 계산.
+- **Output:** 정규화된 셀 중심 좌표 리스트 $\{(u_i, v_i)\}$
+- **Fallback:** 유효 인라이어(Inlier) 앵커가 4점 미만일 경우 해당 프레임 즉시 폐기(Drop).
+
+### Stage 2. 롤링 셔터 검출 및 시공간 봉합 `[Draft]`
+- **Input:** 역투영 좌표가 정렬된 프레임 및 직전 프레임 버퍼 $F_{t-1}$
+- **Process:** 외곽 `timing` 도트의 기댓값 위상 `((q + r + tick) & 1)`과 실측 휘도를 비교하여 위상 반전 경계선 $y = y_{\text{seam}}$ 탐색.
+- **Output:** 단일 시간축으로 정렬된 프레임 $F_t^*$
+- **Fallback:** 경계선 검출 시 프레임 폐기(Baseline) 또는 $F_{t-1}(y \le y_{\text{seam}})$과 $F_t(y > y_{\text{seam}})$를 결합(Temporal Stitching) 후 Stage 3 진행.
+
+### Stage 3. 1차 공간 모멘트 각도 추출 (1st-Order Spatial Moment)
+- **Input:** 각 셀 중심 $(u_i, v_i)$ 반경 $r_{\text{int}} = \lfloor 0.72 R_{\text{cell}} \rfloor$ 내 픽셀 패치
+- **Process:**
+  - 블랙 레벨 감산 후 휘도 $L = 0.299R + 0.587G + 0.114B$ 계산.
+  - 비선형 가중치 $W(L) = 2.2L \ (L > 180)$ else $0.5L$ 적용 및 무게중심 산출:
+    $$C_x = \frac{\sum dx \cdot W(L)}{\sum W(L)} - V_{\text{shake}, x}, \quad C_y = \frac{\sum dy \cdot W(L)}{\sum W(L)} - V_{\text{shake}, y}$$
+  - 각도 양자화: $\text{AngleBits} = \left\lfloor \frac{(\text{atan2}(C_y, C_x) \cdot \frac{180}{\pi} \bmod 360) + 22.5}{45} \right\rfloor \bmod 8$
+- **Output:** 셀별 3-Bit 각도 심볼 및 모멘트 벡터 크기 $\Vert{}\vec{C}\Vert{} = \sqrt{C_x^2 + C_y^2}$
+- **Fallback:** $\Vert{}\vec{C}\Vert{}$가 임계치 미만일 경우 신뢰도(Confidence)를 `0`으로 마킹.
+
+### Stage 4. 광도 보정 및 듀얼 톤 색상 복원 (Photometric & Color Recovery)
+- **Input:** 추정된 각도 $\hat{\theta} = \text{AngleBits} \cdot \frac{\pi}{4}$ 및 셀 픽셀 데이터
+- **Process:**
+  - 가드 밴드 여백에서 측정한 블랙 레벨 오프셋 $K_{\text{black}}$ 차감.
+  - `[Draft]` 인접 앵커 삼각 구역의 Barycentric CCM 행렬 $\mathbf{M}_{\text{CCM}}$ 곱셈.
+  - 각도 $\hat{\theta}$ 기준 $+0.15 R_{\text{cell}}$ 지점(`Outer`)과 $-0.28 R_{\text{cell}}$ 지점(`Inner`)의 RGB를 추출하여 `PALETTE_8`과의 유클리드 거리 $D^2 = \Delta R^2 + \Delta G^2 + \Delta B^2$가 최소인 인덱스 선택.
+- **Output:** 셀별 `(OuterBits, InnerBits)` (각 3-Bit) 및 색공간 최소 거리 $D_{\min}$
+- **Fallback:** $D_{\min} > \text{COLOR\_DIST\_THRESHOLD}$인 셀은 저신뢰도 셀로 분류.
+
+### Stage 5. 다수결 투표, 무결성 검증 및 패킷 조립
+- **Input:** 프레임 내 전체 셀의 복원 비트 및 신뢰도 점수
+- **Process:**
+  - 동일 논리 니블(Nibble)에 매핑된 반복 셀들의 빈도를 집계해 **다수결 투표(Majority Voting)**로 최종 바이트 확정 (`[Draft]` 저신뢰도 셀은 RS Erasure 위치로 전달).
+  - 복원된 `SeedID`와 `DropletPayload`로 계산한 CRC-16(또는 8비트 체크섬)을 헤더의 수신 값과 대조.
+- **Output:** 검증 통과된 `(SeedID, DropletPayload)` 쌍 $\rightarrow$ 3.5절 가우스 소거법 상태 머신에 입력.
+- **Fallback:** CRC 불일치 시 행렬 오염 방지를 위해 해당 패킷을 즉시 폐기하고 `rxDropCount` 증가.
+
+---
+
+## 5. 모듈 인터페이스 정의 (Reference API / Data Structures)
+
+- **작성 내용:** 구현 언어에 종속되지 않는 핵심 데이터 타입과 파이프라인 함수 시그니처를 명세합니다.
+
+```text
+Struct HexCell:
+  q: int32, r: int32, ring: uint8
+  x: float64, y: float64
+  role: Enum { BULLSEYE, HEADER, PAYLOAD, ANCHOR, TIMING, ECC }
+  corner_index: int8          // -1 if not anchor, else 0..5
+
+Struct DropletPacket:
+  seed_id: uint16
+  k_blocks: uint16
+  payload: uint8[BYTES_PER_DROPLET]
+  crc16: uint16
+
+Struct DecoderState:
+  k_blocks: uint16
+  basis_rows: BitVector[K]    // null if rank slot empty
+  basis_payloads: uint8[K][BYTES_PER_DROPLET]
+  solved_count: uint16
+  is_decoded: bool
+
+Function build_hex_grid(max_ring: uint8, cell_radius: float64, center: Point2D) -> HexCell[]
+Function get_indices_from_seed(seed: uint32, k_blocks: uint16) -> uint16[]
+Function encode_droplet(chunks: uint8[][], seed: uint32) -> DropletPacket
+Function decode_cell(image: FrameBuffer, cell: HexCell, glare_offset: float32) -> (uint8 angle, uint8 outer, uint8 inner, float32 conf)
+Function insert_droplet(state: DecoderState, packet: DropletPacket) -> bool
+
+```
+
+---
+
+## 6. 검증용 테스트 벡터 (Conformance Test Vectors)
+
+> **작성 가이드:** 서드파티 구현체가 비트 연산, 부동소수점 반올림, 엔디언 처리에서 오차가 없는지 단위 테스트(Unit Test)로 검증할 수 있도록 **고정된 입력값에 대한 정확한 출력값**을 기재합니다.
+
+* **Vector 1 (격자 좌표 매핑 검증):**
+* **입력:** `MAX_RING = 7`, `CELL_RADIUS = 14.5`, `CENTER = (220.0, 220.0)`, 대상 셀 `(q = 2, r = -1)`
+* **기대 출력:**
+* `ring = 2`, `role = HEADER`
+* $x = 220.0 + 14.5 \times \sqrt{3} \times (2 - 0.5) = \mathbf{257.6721}$
+* $y = 220.0 + 14.5 \times 1.5 \times (-1) = \mathbf{198.2500}$
+
+
+
+
+* **Vector 2 (PRNG 및 파운틴 드로플릿 XOR 검증):**
+* **고정 입력 데이터:** `K = 5`, `BYTES_PER_DROPLET = 12`이며, 소스 블록 `Chunk[0..4]`가 `0x00`부터 `0x3B`(총 60바이트)까지 `1`씩 증가하는 순차 바이트 배열일 때, `Seed = 42` 입력
+* **기대 출력:**
+* `mulberry32(42 * 7919)` 첫 번째 난수 값 및 결정된 차수 $d$
+* 선택된 블록 인덱스 집합 $\mathcal{I}$ (오름차순 정렬)
+* 최종 XOR 결과 12바이트 (`Hex` 문자열 표기)
+
+
+
+
+* **Vector 3 (무결성 검증값 검증):**
+* **고정 입력 데이터:** `SeedID = 0x2A` (`42`), `Payload = 00 11 22 33 44 55 66 77 88 99 AA BB` (총 13바이트)
+* **기대 출력:**
+* `[Baseline]` 8-Bit Weighted Checksum: `0x__` (1 Byte Hex)
+* `[v1.0 Standard]` `CRC-16-CCITT (Poly=0x1021, Init=0xFFFF)`: `0x____` (2 Bytes Hex)
+
+
+
+
+
+```
+
+---
+
+### 💡 이 양식을 채울 때의 핵심 작성 팁
+1. **이론과 규격의 분리 유지:** 각 장의 **`X.0 이론적 설계 근거`**에만 물리·수학적 배경("왜 이렇게 설계했는가")을 서술하고, **`X.1` 이후 본문**은 감정이나 수식어 없이 컴파일러 스펙처럼 건조하고 명확한 조건식·비트 마스크로만 작성하면 가독성과 권위가 극대화됩니다.
+2. **테스트 벡터 값 확정 방법:** 6장의 Vector 2와 Vector 3의 빈칸(`Hex` 값)은 현재 작성하신 `IrisCode`의 `mulberry32` 함수와 CRC-16 함수를 Node.js나 브라우저 콘솔에서 한 번 실행해 나온 실제 출력값을 그대로 복사해 넣으시면 됩니다[cite: 3].
+
+```
